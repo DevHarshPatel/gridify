@@ -9,20 +9,25 @@ import {
   ImagePlus,
   Layers3,
   Minus,
+  MoveHorizontal,
   Plus,
   SlidersHorizontal,
+  Trash2,
   Upload,
+  X,
 } from "lucide-react";
-import { ChangeEvent, DragEvent, useEffect, useMemo, useRef, useState } from "react";
+import { ChangeEvent, DragEvent, PointerEvent as ReactPointerEvent, useEffect, useMemo, useRef, useState } from "react";
 
 type SortMode = "name" | "added" | "modified";
 type ExportFormat = "png" | "jpeg";
 type Orientation = "portrait" | "landscape";
+type PhotoMark = "none" | "success" | "unsuccessful";
 
 type Photo = {
   id: string;
   name: string;
   caption: string;
+  mark: PhotoMark;
   file: File;
   sourceUrl: string;
   thumbnailUrl: string;
@@ -33,6 +38,20 @@ type Photo = {
 const THUMBNAIL_SIZE = 720;
 const A4_RATIO = Math.SQRT2;
 const EXPORT_LONG_EDGE = 2400;
+const SWIPE_THRESHOLD = 90;
+
+// Exam-board colour coding: green = successful, red = not successful.
+const MARK_STYLES: Record<Exclude<PhotoMark, "none">, { background: string; ink: string }> = {
+  success: { background: "#c8ecc0", ink: "#163a1d" },
+  unsuccessful: { background: "#f8c9c3", ink: "#6d1f16" },
+};
+
+function truncateToWidth(context: CanvasRenderingContext2D, text: string, maxWidth: number) {
+  if (context.measureText(text).width <= maxWidth) return text;
+  let result = text;
+  while (result.length > 1 && context.measureText(`${result}…`).width > maxWidth) result = result.slice(0, -1);
+  return `${result}…`;
+}
 
 function makeId(file: File, index: number) {
   return `${file.name}-${file.size}-${file.lastModified}-${index}`;
@@ -135,31 +154,31 @@ async function renderSheet(
     const row = Math.floor(index / columns);
     const x = exportSpacing + column * (tileWidth + exportSpacing);
     const y = exportSpacing + row * (tileHeight + exportSpacing);
-    const imageHeight = tileHeight;
+    const captionHeight = showCaptions ? Math.min(38, Math.round(tileHeight * 0.2)) : 0;
+    const frameHeight = Math.max(1, tileHeight - captionHeight);
 
-    context.save();
-    context.beginPath();
-    context.rect(x, y, tileWidth, imageHeight);
-    context.clip();
+    // Fit the whole image inside its tile — never crop it. As columns or rows
+    // increase the tile shrinks and the image is drawn smaller to match.
     const imageRatio = image.naturalWidth / image.naturalHeight;
-    const tileRatio = tileWidth / imageHeight;
+    const frameRatio = tileWidth / frameHeight;
     let drawWidth = tileWidth;
-    let drawHeight = imageHeight;
-    if (imageRatio > tileRatio) drawWidth = imageHeight * imageRatio;
-    else drawHeight = tileWidth / imageRatio;
-    context.drawImage(image, x + (tileWidth - drawWidth) / 2, y + (imageHeight - drawHeight) / 2, drawWidth, drawHeight);
-    context.restore();
+    let drawHeight = frameHeight;
+    if (imageRatio > frameRatio) drawHeight = tileWidth / imageRatio;
+    else drawWidth = frameHeight * imageRatio;
+    context.drawImage(image, x + (tileWidth - drawWidth) / 2, y + (frameHeight - drawHeight) / 2, drawWidth, drawHeight);
 
     if (showCaptions) {
-      const captionGradient = context.createLinearGradient(0, y + imageHeight - 78, 0, y + imageHeight);
-      captionGradient.addColorStop(0, "rgba(0, 0, 0, 0)");
-      captionGradient.addColorStop(1, "rgba(0, 0, 0, 0.68)");
-      context.fillStyle = captionGradient;
-      context.fillRect(x, y + imageHeight - 78, tileWidth, 78);
-      context.fillStyle = "#ffffff";
-      context.font = "500 22px Arial, sans-serif";
-      context.textBaseline = "bottom";
-      context.fillText(photo.caption, x + 18, y + imageHeight - 16, tileWidth - 36);
+      // Only marked images get a coloured caption bar; unmarked captions sit on the plain sheet.
+      const style = photo.mark === "none" ? null : MARK_STYLES[photo.mark];
+      if (style) {
+        context.fillStyle = style.background;
+        context.fillRect(x, y + frameHeight, tileWidth, captionHeight);
+      }
+      context.fillStyle = style ? style.ink : "#171918";
+      context.font = `600 ${Math.max(9, Math.round(captionHeight * 0.55))}px Arial, sans-serif`;
+      context.textBaseline = "middle";
+      const captionText = truncateToWidth(context, photo.caption || photo.name, Math.max(1, tileWidth - 16));
+      context.fillText(captionText, x + 8, y + frameHeight + captionHeight / 2);
     }
   });
 
@@ -195,8 +214,21 @@ export default function Home() {
   const [error, setError] = useState("");
   const sheetRef = useRef<HTMLDivElement>(null);
   const [previewSheetWidth, setPreviewSheetWidth] = useState(0);
+  const [isReviewing, setIsReviewing] = useState(false);
+  const [reviewIndex, setReviewIndex] = useState(0);
+  const [reviewOffset, setReviewOffset] = useState({ x: 0, y: 0 });
+  const [reviewExit, setReviewExit] = useState<"left" | "right" | null>(null);
+  const [isCardDragging, setIsCardDragging] = useState(false);
+  const [hasReviewed, setHasReviewed] = useState(false);
+  const reviewPanelRef = useRef<HTMLDivElement>(null);
+  const reviewTriggerRef = useRef<HTMLButtonElement>(null);
+  const dragOriginRef = useRef<{ x: number; y: number } | null>(null);
+  const offsetRef = useRef({ x: 0, y: 0 });
+  const exitTimerRef = useRef<number | null>(null);
 
   const sortedPhotos = useMemo(() => sortPhotos(photos, sortMode), [photos, sortMode]);
+  const successCount = sortedPhotos.filter((photo) => photo.mark === "success").length;
+  const unsuccessfulCount = sortedPhotos.filter((photo) => photo.mark === "unsuccessful").length;
   const capacity = columns * rows;
   const sheets = useMemo(() => {
     const pages: Photo[][] = [];
@@ -204,6 +236,12 @@ export default function Home() {
     return pages;
   }, [sortedPhotos, capacity]);
   const currentSheet = sheets[activeSheet] ?? [];
+  const reviewPhoto = sortedPhotos[reviewIndex];
+  const reviewTotal = sortedPhotos.length;
+
+  useEffect(() => {
+    setActiveSheet((sheet) => Math.min(sheet, Math.max(0, sheets.length - 1)));
+  }, [sheets.length]);
 
   useEffect(() => {
     const element = sheetRef.current;
@@ -237,6 +275,7 @@ export default function Home() {
           id: makeId(file, index),
           name: file.name,
           caption: file.name.replace(/\.[^/.]+$/, ""),
+          mark: "none",
           file,
           sourceUrl: URL.createObjectURL(file),
           thumbnailUrl,
@@ -269,6 +308,160 @@ export default function Home() {
   const updateCaption = (id: string, caption: string) => {
     setPhotos((existing) => existing.map((photo) => photo.id === id ? { ...photo, caption } : photo));
   };
+
+  const setPhotoMark = (id: string, mark: PhotoMark) => {
+    setPhotos((existing) => existing.map((photo) => photo.id === id ? { ...photo, mark: photo.mark === mark ? "none" : mark } : photo));
+  };
+
+  const removePhoto = (id: string) => {
+    const target = photos.find((photo) => photo.id === id);
+    if (target) URL.revokeObjectURL(target.sourceUrl);
+    setPhotos((existing) => existing.filter((photo) => photo.id !== id));
+    setStatus(target ? `Removed ${target.name}` : "");
+  };
+
+  const openReview = () => {
+    const firstUnmarked = sortedPhotos.findIndex((photo) => photo.mark === "none");
+    offsetRef.current = { x: 0, y: 0 };
+    setReviewOffset({ x: 0, y: 0 });
+    setReviewExit(null);
+    setReviewIndex(firstUnmarked === -1 ? 0 : firstUnmarked);
+    setHasReviewed(true);
+    setIsReviewing(true);
+  };
+
+  const closeReview = () => {
+    setIsReviewing(false);
+    setReviewOffset({ x: 0, y: 0 });
+    setReviewExit(null);
+    window.setTimeout(() => reviewTriggerRef.current?.focus(), 0);
+  };
+
+  // Animate the card off-screen, then write the mark and move to the next image.
+  const swipeReviewPhoto = (direction: "left" | "right") => {
+    if (!reviewPhoto || reviewExit) return;
+    const photo = reviewPhoto;
+    setReviewExit(direction);
+    setReviewOffset({ x: 0, y: 0 });
+    offsetRef.current = { x: 0, y: 0 };
+    setIsCardDragging(false);
+    exitTimerRef.current = window.setTimeout(() => {
+      setPhotos((existing) => existing.map((item) => item.id === photo.id
+        ? { ...item, mark: direction === "right" ? "success" : "unsuccessful" }
+        : item));
+      setReviewExit(null);
+      setReviewIndex((index) => index + 1);
+    }, 220);
+  };
+
+  const deleteReviewPhoto = () => {
+    if (!reviewPhoto || reviewExit) return;
+    removePhoto(reviewPhoto.id);
+    setReviewOffset({ x: 0, y: 0 });
+    offsetRef.current = { x: 0, y: 0 };
+  };
+
+  const undoReview = () => {
+    if (reviewExit) return;
+    setReviewOffset({ x: 0, y: 0 });
+    offsetRef.current = { x: 0, y: 0 };
+    setReviewIndex((index) => Math.max(0, index - 1));
+  };
+
+  const onReviewPointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (reviewExit) return;
+    dragOriginRef.current = { x: event.clientX, y: event.clientY };
+    setIsCardDragging(true);
+    event.currentTarget.setPointerCapture(event.pointerId);
+  };
+
+  const onReviewPointerMove = (event: ReactPointerEvent<HTMLDivElement>) => {
+    const origin = dragOriginRef.current;
+    if (!origin) return;
+    const next = { x: event.clientX - origin.x, y: event.clientY - origin.y };
+    offsetRef.current = next;
+    setReviewOffset(next);
+  };
+
+  const endReviewDrag = () => {
+    if (!dragOriginRef.current) return;
+    dragOriginRef.current = null;
+    setIsCardDragging(false);
+    if (Math.abs(offsetRef.current.x) > SWIPE_THRESHOLD) swipeReviewPhoto(offsetRef.current.x > 0 ? "right" : "left");
+    else {
+      offsetRef.current = { x: 0, y: 0 };
+      setReviewOffset({ x: 0, y: 0 });
+    }
+  };
+
+  // Keyboard shortcuts read through a ref so the listener never goes stale.
+  const reviewActionsRef = useRef({ swipeReviewPhoto, deleteReviewPhoto, closeReview, undoReview });
+  reviewActionsRef.current = { swipeReviewPhoto, deleteReviewPhoto, closeReview, undoReview };
+
+  useEffect(() => {
+    if (!isReviewing) return;
+    reviewPanelRef.current?.focus();
+    const previousOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+
+    const onKeyDown = (event: KeyboardEvent) => {
+      const actions = reviewActionsRef.current;
+      if (event.key === "Escape") {
+        event.preventDefault();
+        actions.closeReview();
+        return;
+      }
+      if (event.key === "ArrowLeft") {
+        event.preventDefault();
+        actions.swipeReviewPhoto("left");
+        return;
+      }
+      if (event.key === "ArrowRight") {
+        event.preventDefault();
+        actions.swipeReviewPhoto("right");
+        return;
+      }
+      if (event.key === "Delete" || event.key === "Backspace") {
+        event.preventDefault();
+        actions.deleteReviewPhoto();
+        return;
+      }
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "z") {
+        event.preventDefault();
+        actions.undoReview();
+        return;
+      }
+      if (event.key === "Tab") {
+        const panel = reviewPanelRef.current;
+        if (!panel) return;
+        const focusable = Array.from(panel.querySelectorAll<HTMLElement>("button:not(:disabled)"));
+        if (!focusable.length) return;
+        const first = focusable[0];
+        const last = focusable[focusable.length - 1];
+        if (event.shiftKey && document.activeElement === first) {
+          event.preventDefault();
+          last.focus();
+        } else if (!event.shiftKey && document.activeElement === last) {
+          event.preventDefault();
+          first.focus();
+        }
+      }
+    };
+
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      document.body.style.overflow = previousOverflow;
+    };
+  }, [isReviewing]);
+
+  useEffect(() => () => {
+    if (exitTimerRef.current) window.clearTimeout(exitTimerRef.current);
+  }, []);
+
+  useEffect(() => {
+    if (isReviewing && photos.length === 0) setIsReviewing(false);
+  }, [isReviewing, photos.length]);
 
   const changeColumns = (value: number) => setColumns(Math.min(20, Math.max(2, value)));
   const changeRows = (value: number) => setRows(Math.min(20, Math.max(1, value)));
@@ -308,6 +501,12 @@ export default function Home() {
     }
   };
 
+  const swipeProgress = Math.max(-1, Math.min(1, reviewOffset.x / SWIPE_THRESHOLD));
+  const cardTransform = reviewExit
+    ? `translate(${(reviewExit === "left" ? -1 : 1) * 760}px, 60px) rotate(${(reviewExit === "left" ? -1 : 1) * 16}deg)`
+    : `translate(${reviewOffset.x}px, ${reviewOffset.y}px) rotate(${reviewOffset.x / 22}deg)`;
+  const reviewProgress = reviewTotal ? Math.round((Math.min(reviewIndex, reviewTotal) / reviewTotal) * 100) : 0;
+
   return (
     <div className="app-shell">
       <header className="topbar">
@@ -316,18 +515,12 @@ export default function Home() {
           <span>Gridify</span><span className="byline">By Harsh Patel</span>
         </div>
         <div className="topbar-meta">
-          <span>Made for the Creatives.</span>
+          <span>Made for artists.</span>
         </div>
       </header>
 
       <main className="main">
-        <section className="intro" aria-labelledby="page-title">
-          <div>
-            <div className="eyebrow">Contact sheet maker / 01</div>
-            <h1 id="page-title">Your images,<br />in formation.</h1>
-          </div>
-          <p className="intro-copy">Drop a batch of photos, find the right rhythm, and export a sheet ready to share.</p>
-        </section>
+        <h1 className="visually-hidden">Gridify contact sheet maker</h1>
 
         {photos.length === 0 && !isProcessing ? (
           <label
@@ -354,7 +547,19 @@ export default function Home() {
                   <span className="section-title" id="preview-title">Live preview</span>
                   <span className="section-meta"> &nbsp;·&nbsp; {photos.length} {photos.length === 1 ? "image" : "images"}</span>
                 </div>
-                <label className="secondary-button" htmlFor="photo-upload"><Plus size={15} aria-hidden="true" /> Add photos<input ref={inputRef} id="photo-upload" className="file-input" type="file" accept="image/jpeg,image/png,image/webp,image/heic,image/heif" multiple onChange={onInputChange} /></label>
+                <div className="workspace-actions">
+                  {!hasReviewed && (
+                    <span className="review-coach" aria-hidden="true">
+                      <span>Swipe to colour code images</span>
+                      <svg className="review-coach-arrow" viewBox="0 0 46 26" fill="none">
+                        <path d="M4 20C14 24 34 14 40 14" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" />
+                        <path d="M32 9.5L40 14L32 18.5" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" />
+                      </svg>
+                    </span>
+                  )}
+                  <button ref={reviewTriggerRef} type="button" className="primary-button review-cta" onClick={openReview}><MoveHorizontal size={16} aria-hidden="true" /> Review</button>
+                  <label className="secondary-button" htmlFor="photo-upload"><Plus size={15} aria-hidden="true" /> Add photos<input ref={inputRef} id="photo-upload" className="file-input" type="file" accept="image/jpeg,image/png,image/webp,image/heic,image/heif" multiple onChange={onInputChange} /></label>
+                </div>
               </div>
               <div className="preview-wrap">
                 {isProcessing ? (
@@ -368,8 +573,8 @@ export default function Home() {
                     <div className="sheet-grid" style={{ gridTemplateColumns: `repeat(${columns}, minmax(0, 1fr))`, gridTemplateRows: `repeat(${rows}, minmax(0, 1fr))`, gap: `${spacing}px` }}>
                       {currentSheet.map((photo) => (
                         <figure className="photo-tile" key={photo.id}>
-                          <img src={photo.thumbnailUrl} alt={photo.caption || photo.name} />
-                          {showCaptions && <figcaption>{photo.caption || photo.name}</figcaption>}
+                          <div className="photo-frame"><img src={photo.thumbnailUrl} alt={photo.caption || photo.name} /></div>
+                          {showCaptions && <figcaption className={`mark-${photo.mark}`}>{photo.caption || photo.name}</figcaption>}
                         </figure>
                       ))}
                     </div>
@@ -421,7 +626,7 @@ export default function Home() {
               </div>
               <div className="control-group">
                 <div className="toggle-row">
-                  <div className="toggle-copy"><strong>Show captions</strong><small>Editable below the preview</small></div>
+                  <div className="toggle-copy"><strong>Show captions</strong><small>{successCount} successful · {unsuccessfulCount} not</small></div>
                   <button type="button" className={`switch${showCaptions ? " on" : ""}`} role="switch" aria-checked={showCaptions} aria-label="Show captions" onClick={() => setShowCaptions((visible) => !visible)}><span>{showCaptions && <Check size={11} color="#171918" aria-hidden="true" />}</span></button>
                 </div>
               </div>
@@ -446,15 +651,120 @@ export default function Home() {
 
         {photos.length > 0 && !isProcessing && (
           <section className="caption-editor" aria-labelledby="caption-title">
-            <div className="caption-editor-header"><h2 id="caption-title">Captions</h2><span className="section-meta">{showCaptions ? "Visible on sheet" : "Hidden on sheet"}</span></div>
+            <div className="caption-editor-header">
+              <h2 id="caption-title">Images &amp; captions</h2>
+              <div className="caption-editor-actions">
+                <span className="section-meta">
+                  {successCount} successful · {unsuccessfulCount} not · {showCaptions ? "captions on sheet" : "captions hidden"}
+                </span>
+                <button type="button" className="secondary-button" onClick={openReview}><MoveHorizontal size={14} aria-hidden="true" /> Review</button>
+              </div>
+            </div>
+            <p className="control-hint mark-legend">
+              Mark each image green for successful or red for not successful — the caption on the contact sheet carries the same colour.
+            </p>
             <div className="caption-list">
-              {sortedPhotos.map((photo) => <label className="caption-field" key={photo.id}><img src={photo.thumbnailUrl} alt="" /><input aria-label={`Caption for ${photo.name}`} value={photo.caption} onChange={(event) => updateCaption(photo.id, event.target.value)} /></label>)}
+              {sortedPhotos.map((photo) => (
+                <div className={`caption-field mark-${photo.mark}`} key={photo.id}>
+                  <img src={photo.thumbnailUrl} alt="" />
+                  <input aria-label={`Caption for ${photo.name}`} value={photo.caption} onChange={(event) => updateCaption(photo.id, event.target.value)} />
+                  <div className="mark-group" role="group" aria-label={`Mark ${photo.name}`}>
+                    <button
+                      type="button"
+                      className="mark-button success"
+                      aria-pressed={photo.mark === "success"}
+                      aria-label={`Mark ${photo.name} as successful`}
+                      title="Successful"
+                      onClick={() => setPhotoMark(photo.id, "success")}
+                    >
+                      <Check size={13} aria-hidden="true" />
+                    </button>
+                    <button
+                      type="button"
+                      className="mark-button unsuccessful"
+                      aria-pressed={photo.mark === "unsuccessful"}
+                      aria-label={`Mark ${photo.name} as not successful`}
+                      title="Not successful"
+                      onClick={() => setPhotoMark(photo.id, "unsuccessful")}
+                    >
+                      <X size={13} aria-hidden="true" />
+                    </button>
+                  </div>
+                  <button
+                    type="button"
+                    className="remove-button"
+                    aria-label={`Remove ${photo.name}`}
+                    title="Remove image"
+                    onClick={() => removePhoto(photo.id)}
+                  >
+                    <Trash2 size={13} aria-hidden="true" />
+                  </button>
+                </div>
+              ))}
             </div>
           </section>
         )}
 
         {photos.length === 0 && !isProcessing && error && <p className="status error" role="alert">{error}</p>}
       </main>
+
+      {isReviewing && (
+        <div className="review-overlay" role="dialog" aria-modal="true" aria-labelledby="review-title">
+          <div className="review-panel" ref={reviewPanelRef} tabIndex={-1}>
+            <div className="review-head">
+              <div className="review-head-copy">
+                <span className="section-title" id="review-title">Review images</span>
+                <span className="review-progress">{reviewTotal ? `${Math.min(reviewIndex + 1, reviewTotal)} / ${reviewTotal}` : "0 / 0"}</span>
+              </div>
+              <button type="button" className="icon-button" aria-label="Close review" onClick={closeReview}><X size={15} aria-hidden="true" /></button>
+            </div>
+            <div className="review-bar" aria-hidden="true"><span style={{ width: `${reviewProgress}%` }} /></div>
+
+            {reviewPhoto ? (
+              <>
+                <div className="review-stage">
+                  <div
+                    key={reviewPhoto.id}
+                    className={`review-card${isCardDragging ? " is-dragging" : ""}`}
+                    style={{
+                      transform: cardTransform,
+                      transition: isCardDragging ? "none" : "transform 220ms ease-out, opacity 220ms ease-out",
+                      opacity: reviewExit ? 0 : 1,
+                    }}
+                    onPointerDown={onReviewPointerDown}
+                    onPointerMove={onReviewPointerMove}
+                    onPointerUp={endReviewDrag}
+                    onPointerCancel={endReviewDrag}
+                  >
+                    <img src={reviewPhoto.thumbnailUrl} alt={reviewPhoto.caption || reviewPhoto.name} draggable={false} />
+                    <span className="review-stamp not" style={{ opacity: Math.max(0, -swipeProgress) }} aria-hidden="true">Not successful</span>
+                    <span className="review-stamp yes" style={{ opacity: Math.max(0, swipeProgress) }} aria-hidden="true">Successful</span>
+                  </div>
+                </div>
+                <p className="review-caption">{reviewPhoto.caption || reviewPhoto.name}</p>
+                <div className="review-actions">
+                  <button type="button" className="review-btn reject" aria-label="Mark as not successful" title="Not successful" onClick={() => swipeReviewPhoto("left")}><X size={22} aria-hidden="true" /></button>
+                  <button type="button" className="review-btn accept" aria-label="Mark as successful" title="Successful" onClick={() => swipeReviewPhoto("right")}><Check size={22} aria-hidden="true" /></button>
+                </div>
+                <div className="review-secondary">
+                  <button type="button" className="text-button" onClick={undoReview} disabled={reviewIndex === 0}>Undo</button>
+                  <button type="button" className="text-button review-delete" onClick={deleteReviewPhoto}>Delete image</button>
+                </div>
+                <p className="review-hint">Swipe, or press <kbd>←</kbd> not successful · <kbd>→</kbd> successful · <kbd>Ctrl Z</kbd> undo · <kbd>Del</kbd> delete · <kbd>Esc</kbd> close</p>
+              </>
+            ) : (
+              <div className="review-done">
+                <p className="review-done-title">Every image reviewed</p>
+                <p className="review-done-copy">{successCount} successful · {unsuccessfulCount} not successful</p>
+                <div className="review-done-actions">
+                  <button type="button" className="secondary-button" onClick={() => { setReviewIndex(0); setReviewOffset({ x: 0, y: 0 }); }}>Review again</button>
+                  <button type="button" className="primary-button" onClick={closeReview}>Back to sheet</button>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
     </div>
   );
 }
